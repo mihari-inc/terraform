@@ -1,7 +1,10 @@
 version: 2
+# Explicit: GoReleaser would otherwise derive it from the directory or the git
+# remote — `terraform-provider` inside the monorepo — and the registry only
+# accepts archives named terraform-provider-<name>_<version>_<os>_<arch>.zip.
+project_name: terraform-provider-mihari
 before:
   hooks:
-    # this is just an example and not a requirement for provider building/publishing
     - go mod tidy
 builds:
 - env:

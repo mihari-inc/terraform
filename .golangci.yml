@@ -1,0 +1,40 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - copyloopvar
+    - depguard
+    - durationcheck
+    - errcheck
+    - forcetypeassert
+    - ineffassign
+    - makezero
+    - misspell
+    - nilerr
+    - predeclared
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+    - usetesting
+  settings:
+    depguard:
+      rules:
+        main:
+          list-mode: lax
+          deny:
+            - pkg: github.com/hashicorp/terraform-plugin-sdk/v2
+              desc: "use terraform-plugin-framework and terraform-plugin-testing"
+  exclusions:
+    rules:
+      # Test helpers and fakes legitimately type-assert their own state and
+      # take parameters that only one caller varies today.
+      - path: _test\.go|fake/
+        linters:
+          - forcetypeassert
+          - unparam
+
+formatters:
+  enable:
+    - gofmt

@@ -1,0 +1,24 @@
+# Build output
+/terraform-provider-mihari
+/terraform-provider-mihari_*
+/bin/
+/dist/
+
+# Terraform working files (examples, manual tests)
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfvars
+!examples/**/*.tfvars.example
+
+# Go
+*.test
+*.out
+coverage.*
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

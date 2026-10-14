@@ -1,58 +1,75 @@
-# HTTP status monitor
-resource "mihari_monitor" "api_health" {
-  name           = "API Health Check"
-  type           = "http_status"
-  url            = "https://api.example.com/health"
-  protocol       = "https"
-  check_interval = 3
-  timeout        = 30
-  check_ssl      = true
-  is_active      = true
-  policy_id      = mihari_policy.critical.id
-
-  headers = {
-    "X-Custom-Header" = "monitoring"
-  }
+variable "health_check_token" {
+  type      = string
+  sensitive = true
 }
 
-# Keyword monitoring
-resource "mihari_monitor" "website_keyword" {
-  name           = "Website Contains Login"
-  type           = "url_contains"
-  url            = "https://www.example.com"
-  keyword        = "Sign In"
-  check_interval = 5
-  timeout        = 30
-  is_active      = true
+# HTTP: the JSON health endpoint must answer 200 and contain "ok", within
+# 5 seconds, checked every minute. A failure pages the payments policy.
+resource "mihari_monitor" "payments_api" {
+  name                 = "Payments API"
+  type                 = "http"
+  target               = "https://api.example.com/health"
+  expected_status_code = 200
+  keyword              = "ok"
+  timeout_ms           = 5000
+  interval_seconds     = 60
+  regions              = ["EU-WEST-1"]
+  tags                 = ["payments", "critical"]
+  escalation_policy_id = mihari_escalation_policy.payments.id
+
+  # Sent in this order; values are sensitive.
+  request_headers = [
+    { name = "Accept", value = "application/json" },
+    { name = "Authorization", value = "Bearer ${var.health_check_token}" },
+  ]
 }
 
-# TCP port monitor
-resource "mihari_monitor" "tcp_database" {
-  name           = "Database TCP Check"
-  type           = "tcp_port"
-  host           = "db.internal.example.com"
-  port           = 5432
-  check_interval = 2
-  timeout        = 10
-  is_active      = true
+# HTTP POST with a body, not following redirects.
+resource "mihari_monitor" "webhook_receiver" {
+  name             = "Webhook receiver"
+  type             = "http"
+  target           = "https://hooks.example.com/ping"
+  method           = "POST"
+  request_body     = jsonencode({ ping = true })
+  follow_redirects = false
+  team             = "integrations"
 }
 
-# DNS monitor
-resource "mihari_monitor" "dns_check" {
-  name           = "DNS Resolution Check"
-  type           = "dns"
-  host           = "example.com"
-  check_interval = 10
-  timeout        = 15
-  is_active      = true
+# TCP: the database port must accept connections. Checks run every 30 seconds
+# (a billed Platform-plan feature below 60 seconds).
+resource "mihari_monitor" "postgres" {
+  name             = "Payments database"
+  type             = "tcp"
+  target           = "db.example.com:5432"
+  interval_seconds = 30
+  retries          = 1
 }
 
-# Ping monitor
-resource "mihari_monitor" "ping_check" {
-  name           = "Server Ping"
-  type           = "ping"
-  host           = "10.0.1.50"
-  check_interval = 1
-  timeout        = 10
-  is_active      = true
+# SSL: degraded from 30 days before the certificate expires (shown on status
+# pages, but no incident and nobody paged), down once it has expired or is
+# untrusted. Checked hourly.
+resource "mihari_monitor" "certificate" {
+  name                      = "api.example.com certificate"
+  type                      = "ssl"
+  target                    = "api.example.com:443"
+  ssl_expiry_threshold_days = 30
+  interval_seconds          = 3600
+}
+
+# DNS: the SPF record must be published.
+resource "mihari_monitor" "spf" {
+  name               = "SPF record"
+  type               = "dns"
+  target             = "example.com"
+  dns_record_type    = "TXT"
+  dns_expected_value = "v=spf1"
+  interval_seconds   = 900
+}
+
+# Paused during a migration: the checks stop, the configuration is kept.
+resource "mihari_monitor" "legacy_api" {
+  name   = "Legacy API"
+  type   = "http"
+  target = "https://legacy.example.com/health"
+  paused = true
 }

@@ -3,593 +3,255 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
-func TestNewClient(t *testing.T) {
-	c := NewClient(ClientConfig{
-		BaseURL:        "https://api.mihari.io/",
-		APIToken:       "test-token",
-		OrganizationID: "org-123",
+func newTestClient(t *testing.T, h http.HandlerFunc) (*Client, *[]time.Duration) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c, err := New(Config{BaseURL: srv.URL, Token: "tok", UserAgent: "ua/1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var waits []time.Duration
+	c.sleep = func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return nil
+	}
+	return c, &waits
+}
+
+func TestNewValidatesConfig(t *testing.T) {
+	if _, err := New(Config{Token: ""}); err == nil {
+		t.Fatal("expected an error without token")
+	}
+	if _, err := New(Config{BaseURL: "ftp://x", Token: "t"}); err == nil {
+		t.Fatal("expected an error for a non-http scheme")
+	}
+	c, err := New(Config{Token: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.BaseURL() != DefaultBaseURL {
+		t.Fatalf("default base URL = %q", c.BaseURL())
+	}
+}
+
+func TestPathEscapesSegments(t *testing.T) {
+	if got := Path("v1", "uptime", "monitors", "a b/c"); got != "/v1/uptime/monitors/a%20b%2Fc" {
+		t.Fatalf("Path = %q", got)
+	}
+}
+
+func TestRequestHeadersAndBody(t *testing.T) {
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("User-Agent") != "ua/1" {
+			t.Errorf("User-Agent = %q", r.Header.Get("User-Agent"))
+		}
+		if r.Method != http.MethodPatch || r.URL.Path != "/v1/things/1" {
+			t.Errorf("got %s %s", r.Method, r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		// Unset Opt omitted, Null sent as null, Value sent.
+		if string(body) != `{"name":"x","description":null}` {
+			t.Errorf("body = %s", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","name":"x"}`))
 	})
 
-	if c.BaseURL != "https://api.mihari.io" {
-		t.Errorf("expected trailing slash to be trimmed, got %s", c.BaseURL)
+	type req struct {
+		Name        Opt[string] `json:"name,omitzero"`
+		Description Opt[string] `json:"description,omitzero"`
+		Team        Opt[string] `json:"team,omitzero"`
 	}
-	if c.APIToken != "test-token" {
-		t.Errorf("expected token test-token, got %s", c.APIToken)
+	var out struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
 	}
-	if c.OrganizationID != "org-123" {
-		t.Errorf("expected org org-123, got %s", c.OrganizationID)
+	err := c.Patch(context.Background(), Path("v1", "things", "1"), req{
+		Name: Value("x"), Description: Null[string](),
+	}, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ID != "1" || out.Name != "x" {
+		t.Fatalf("decoded %+v", out)
 	}
 }
 
-func TestDoRequest_AuthHeaders(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer test-token" {
-			t.Errorf("expected Authorization header, got %s", r.Header.Get("Authorization"))
+func TestQueryIsEncoded(t *testing.T) {
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("name") != "a&b" {
+			t.Errorf("query = %q", r.URL.RawQuery)
 		}
-		if r.Header.Get("x-organization-id") != "org-123" {
-			t.Errorf("expected x-organization-id header, got %s", r.Header.Get("x-organization-id"))
-		}
-		if r.Header.Get("Content-Type") != "application/json" {
-			t.Errorf("expected Content-Type application/json, got %s", r.Header.Get("Content-Type"))
-		}
-		if r.Header.Get("Accept") != "application/json" {
-			t.Errorf("expected Accept application/json, got %s", r.Header.Get("Accept"))
-		}
-		w.WriteHeader(200)
-		w.Write([]byte(`{"data":{}}`))
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{
-		BaseURL:        server.URL,
-		APIToken:       "test-token",
-		OrganizationID: "org-123",
+		_, _ = w.Write([]byte(`[]`))
 	})
-
-	_, _, err := c.doRequest(context.Background(), "GET", "test", nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	var out []any
+	if err := c.Get(context.Background(), "/v1/x", url.Values{"name": {"a&b"}}, &out); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestDoRequest_404ReturnsAPIError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(404)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Not found"})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	_, _, err := c.doRequest(context.Background(), "GET", "test", nil)
-	if err == nil {
-		t.Fatal("expected error for 404")
-	}
-
-	apiErr, ok := err.(*APIError)
-	if !ok {
-		t.Fatalf("expected *APIError, got %T", err)
-	}
-	if !apiErr.IsNotFound() {
-		t.Errorf("expected IsNotFound() true, got false")
-	}
-	if apiErr.StatusCode != 404 {
-		t.Errorf("expected status 404, got %d", apiErr.StatusCode)
-	}
-}
-
-func TestDoRequest_422ValidationError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(422)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"message": "The given data was invalid.",
-			"errors": map[string][]string{
-				"name": {"The name field is required."},
-				"type": {"The type field is required."},
-			},
+func TestErrorDecodingArrayAndString(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+		want   []string
+		check  func(error) bool
+	}{
+		"validation array": {400, `{"statusCode":400,"message":["name must be a string","type is invalid"],"error":"Bad Request"}`, []string{"name must be a string", "type is invalid"}, IsBadRequest},
+		"string":           {404, `{"statusCode":404,"message":"Monitor x not found","error":"Not Found"}`, []string{"Monitor x not found"}, IsNotFound},
+		"error only":       {409, `{"statusCode":409,"error":"Conflict"}`, []string{"Conflict"}, IsConflict},
+		"plan":             {403, `{"statusCode":403,"message":"SMS is a Platform feature.","error":"Forbidden"}`, []string{"SMS is a Platform feature."}, IsForbidden},
+		"not json":         {500, `boom`, nil, func(error) bool { return true }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			c.maxRetries = 0
+			err := c.Get(context.Background(), "/v1/x", nil, nil)
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("expected *APIError, got %v", err)
+			}
+			if apiErr.StatusCode != tc.status {
+				t.Fatalf("status = %d", apiErr.StatusCode)
+			}
+			if strings.Join(apiErr.Messages, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("messages = %q", apiErr.Messages)
+			}
+			if !tc.check(err) {
+				t.Fatalf("status helper did not match %v", err)
+			}
+			if !strings.Contains(err.Error(), "GET /v1/x") {
+				t.Fatalf("error text = %q", err.Error())
+			}
 		})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	_, _, err := c.doRequest(context.Background(), "POST", "test", map[string]string{})
-	if err == nil {
-		t.Fatal("expected error for 422")
-	}
-
-	apiErr, ok := err.(*APIError)
-	if !ok {
-		t.Fatalf("expected *APIError, got %T", err)
-	}
-	if apiErr.StatusCode != 422 {
-		t.Errorf("expected status 422, got %d", apiErr.StatusCode)
-	}
-	if len(apiErr.Errors) != 2 {
-		t.Errorf("expected 2 validation errors, got %d", len(apiErr.Errors))
 	}
 }
 
-func TestDoRequest_500ServerError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Internal Server Error"})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	_, _, err := c.doRequest(context.Background(), "GET", "test", nil)
-	if err == nil {
-		t.Fatal("expected error for 500")
-	}
-
-	apiErr, ok := err.(*APIError)
-	if !ok {
-		t.Fatalf("expected *APIError, got %T", err)
-	}
-	if apiErr.StatusCode != 500 {
-		t.Errorf("expected status 500, got %d", apiErr.StatusCode)
-	}
-}
-
-// --- Monitor Tests ---
-
-func TestGetMonitor_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" {
-			t.Errorf("expected GET, got %s", r.Method)
+func TestRetriesRateLimitHonouringRetryAfter(t *testing.T) {
+	var calls atomic.Int32
+	c, waits := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) < 3 {
+			w.Header().Set("Retry-After", "7")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"statusCode":429,"code":"RATE_LIMITED","message":"slow down","retryAfter":7}`))
+			return
 		}
-		if r.URL.Path != "/api/v1/monitors/mon-123" {
-			t.Errorf("expected path /api/v1/monitors/mon-123, got %s", r.URL.Path)
-		}
-		w.WriteHeader(200)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data": map[string]interface{}{
-				"id":             "mon-123",
-				"title":          "My Monitor",
-				"type":           "http_status",
-				"url":            "https://example.com",
-				"check_interval": 5,
-				"timeout":        30,
-				"is_active":      true,
-				"check_ssl":      true,
-				"status":         "up",
-				"created_at":     "2024-01-01T00:00:00Z",
-				"updated_at":     "2024-01-01T00:00:00Z",
-			},
-		})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	monitor, err := c.GetMonitor(context.Background(), "mon-123")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if monitor == nil {
-		t.Fatal("expected monitor, got nil")
-	}
-	if monitor.ID != "mon-123" {
-		t.Errorf("expected ID mon-123, got %s", monitor.ID)
-	}
-	if monitor.Title != "My Monitor" {
-		t.Errorf("expected title My Monitor, got %s", monitor.Title)
-	}
-	if monitor.Type != "http_status" {
-		t.Errorf("expected type http_status, got %s", monitor.Type)
-	}
-	if monitor.CheckInterval != 5 {
-		t.Errorf("expected check_interval 5, got %d", monitor.CheckInterval)
-	}
-}
-
-func TestGetMonitor_NotFound(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(404)
-		json.NewEncoder(w).Encode(map[string]string{"message": "Not found"})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	monitor, err := c.GetMonitor(context.Background(), "nonexistent")
-	if err != nil {
-		t.Fatalf("expected nil error for 404, got: %v", err)
-	}
-	if monitor != nil {
-		t.Errorf("expected nil monitor for 404, got: %+v", monitor)
-	}
-}
-
-func TestCreateMonitor_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" {
-			t.Errorf("expected POST, got %s", r.Method)
-		}
-
-		var body map[string]interface{}
-		json.NewDecoder(r.Body).Decode(&body)
-
-		if body["name"] != "Test Monitor" {
-			t.Errorf("expected name Test Monitor, got %v", body["name"])
-		}
-		if body["type"] != "http_status" {
-			t.Errorf("expected type http_status, got %v", body["type"])
-		}
-
-		w.WriteHeader(201)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data": map[string]interface{}{
-				"id":             "new-mon-id",
-				"title":          "Test Monitor",
-				"type":           "http_status",
-				"url":            "https://example.com",
-				"check_interval": 5,
-				"timeout":        30,
-				"is_active":      true,
-				"check_ssl":      false,
-				"status":         "up",
-				"created_at":     "2024-01-01T00:00:00Z",
-				"updated_at":     "2024-01-01T00:00:00Z",
-			},
-		})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	interval := 5
-	timeout := 30
-	monitor, err := c.CreateMonitor(context.Background(), MonitorRequest{
-		Name:          "Test Monitor",
-		Type:          "http_status",
-		URL:           "https://example.com",
-		CheckInterval: &interval,
-		Timeout:       &timeout,
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	var out map[string]bool
+	// POST is retried on 429: the request was refused before any handler ran.
+	if err := c.Post(context.Background(), "/v1/x", map[string]string{}, &out); err != nil {
+		t.Fatal(err)
 	}
-	if monitor.ID != "new-mon-id" {
-		t.Errorf("expected ID new-mon-id, got %s", monitor.ID)
+	if calls.Load() != 3 || !out["ok"] {
+		t.Fatalf("calls = %d, out = %v", calls.Load(), out)
 	}
-}
-
-func TestDeleteMonitor_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "DELETE" {
-			t.Errorf("expected DELETE, got %s", r.Method)
-		}
-		w.WriteHeader(204)
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	err := c.DeleteMonitor(context.Background(), "mon-123")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if len(*waits) != 2 || (*waits)[0] != 7*time.Second {
+		t.Fatalf("waits = %v", *waits)
 	}
 }
 
-// --- Heartbeat Tests ---
-
-func TestGetHeartbeat_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(200)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data": map[string]interface{}{
-				"id":           "hb-123",
-				"name":         "Nightly Backup",
-				"period":       1440,
-				"grace_period": 30,
-				"is_active":    true,
-				"status":       "up",
-				"created_at":   "2024-01-01T00:00:00Z",
-				"updated_at":   "2024-01-01T00:00:00Z",
-			},
-		})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	hb, err := c.GetHeartbeat(context.Background(), "hb-123")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if hb.Name != "Nightly Backup" {
-		t.Errorf("expected name Nightly Backup, got %s", hb.Name)
-	}
-	if hb.Period != 1440 {
-		t.Errorf("expected period 1440, got %d", hb.Period)
-	}
-}
-
-// --- Policy Tests ---
-
-func TestGetPolicy_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(200)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data": map[string]interface{}{
-				"id":          "pol-123",
-				"name":        "Critical Policy",
-				"type":        "template",
-				"retry_count": 3,
-				"retry_delay": 5,
-				"steps": []map[string]interface{}{
-					{
-						"id":                "step-1",
-						"wait_before":       0,
-						"call":              false,
-						"push_notification": true,
-						"sms":               false,
-						"email":             true,
-						"members": []map[string]interface{}{
-							{"type": "current_persons_on_call", "id": nil},
-						},
-					},
-				},
-				"created_at": "2024-01-01T00:00:00Z",
-				"updated_at": "2024-01-01T00:00:00Z",
-			},
-		})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	policy, err := c.GetPolicy(context.Background(), "pol-123")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if policy.Name != "Critical Policy" {
-		t.Errorf("expected name Critical Policy, got %s", policy.Name)
-	}
-	if len(policy.Steps) != 1 {
-		t.Fatalf("expected 1 step, got %d", len(policy.Steps))
-	}
-	if len(policy.Steps[0].Members) != 1 {
-		t.Fatalf("expected 1 member, got %d", len(policy.Steps[0].Members))
-	}
-	if policy.Steps[0].Members[0].Type != "current_persons_on_call" {
-		t.Errorf("expected member type current_persons_on_call, got %s", policy.Steps[0].Members[0].Type)
-	}
-}
-
-func TestCreatePolicy_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]interface{}
-		json.NewDecoder(r.Body).Decode(&body)
-
-		if body["name"] != "New Policy" {
-			t.Errorf("expected name New Policy, got %v", body["name"])
-		}
-
-		steps, ok := body["steps"].([]interface{})
-		if !ok || len(steps) != 1 {
-			t.Fatalf("expected 1 step in request")
-		}
-
-		w.WriteHeader(201)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data": map[string]interface{}{
-				"id":          "pol-new",
-				"name":        "New Policy",
-				"type":        "template",
-				"retry_count": 3,
-				"retry_delay": 5,
-				"steps":       []map[string]interface{}{},
-				"created_at":  "2024-01-01T00:00:00Z",
-				"updated_at":  "2024-01-01T00:00:00Z",
-			},
-		})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	policy, err := c.CreatePolicy(context.Background(), PolicyRequest{
-		Name:       "New Policy",
-		Type:       "template",
-		RetryCount: 3,
-		RetryDelay: 5,
-		Steps: []PolicyStepRequest{
-			{
-				WaitBefore:       0,
-				Call:             false,
-				PushNotification: true,
-				SMS:              false,
-				Email:            true,
-				Members: []PolicyStepMemberRequest{
-					{Type: "current_persons_on_call"},
-				},
-			},
-		},
+func TestRetriesGatewayErrorsOnlyForIdempotentMethods(t *testing.T) {
+	var calls atomic.Int32
+	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if policy.ID != "pol-new" {
-		t.Errorf("expected ID pol-new, got %s", policy.ID)
-	}
-}
+	c.maxRetries = 2
 
-// --- StatusPage Tests ---
-
-func TestGetStatusPage_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(200)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data": map[string]interface{}{
-				"id":                          "sp-123",
-				"company_name":                "Acme Corp",
-				"subdomain":                   "status-acme",
-				"password_protection_enabled": false,
-				"ip_allowlist_enabled":        false,
-				"ip_allowlist":                []string{},
-				"sections": []map[string]interface{}{
-					{
-						"id":   "sec-1",
-						"name": "Core Services",
-						"resources": []map[string]interface{}{
-							{
-								"id":            "res-1",
-								"resource_id":   "mon-123",
-								"resource_type": "monitor",
-								"title":         "API",
-								"description":   "Main API",
-							},
-						},
-					},
-				},
-				"created_at": "2024-01-01T00:00:00Z",
-				"updated_at": "2024-01-01T00:00:00Z",
-			},
-		})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	page, err := c.GetStatusPage(context.Background(), "sp-123")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := c.Get(context.Background(), "/v1/x", nil, nil); err == nil {
+		t.Fatal("expected an error")
 	}
-	if page.CompanyName != "Acme Corp" {
-		t.Errorf("expected company Acme Corp, got %s", page.CompanyName)
+	if calls.Load() != 3 {
+		t.Fatalf("GET calls = %d, want 3", calls.Load())
 	}
-	if len(page.Sections) != 1 {
-		t.Fatalf("expected 1 section, got %d", len(page.Sections))
+
+	calls.Store(0)
+	if err := c.Post(context.Background(), "/v1/x", struct{}{}, nil); err == nil {
+		t.Fatal("expected an error")
 	}
-	if len(page.Sections[0].Resources) != 1 {
-		t.Fatalf("expected 1 resource, got %d", len(page.Sections[0].Resources))
+	if calls.Load() != 1 {
+		t.Fatalf("POST calls = %d, want 1 (never retried on 502)", calls.Load())
 	}
 }
 
-// --- OnCallCalendar Tests ---
-
-func TestGetOnCallCalendar_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(200)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data": map[string]interface{}{
-				"id":          "cal-123",
-				"name":        "Engineering On-Call",
-				"description": "Primary rotation",
-				"is_active":   true,
-				"created_at":  "2024-01-01T00:00:00Z",
-				"updated_at":  "2024-01-01T00:00:00Z",
-			},
-		})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	cal, err := c.GetOnCallCalendar(context.Background(), "cal-123")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestBackoffIsCapped(t *testing.T) {
+	c, _ := newTestClient(t, func(http.ResponseWriter, *http.Request) {})
+	if got := c.backoff(0); got != time.Second {
+		t.Fatalf("backoff(0) = %v", got)
 	}
-	if cal.Name != "Engineering On-Call" {
-		t.Errorf("expected name Engineering On-Call, got %s", cal.Name)
+	if got := c.backoff(20); got != defaultRetryWaitMax {
+		t.Fatalf("backoff(20) = %v", got)
 	}
 }
 
-// --- OnCallRotation Tests ---
-
-func TestCreateOnCallRotation_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]interface{}
-		json.NewDecoder(r.Body).Decode(&body)
-
-		if body["on_call_calendar_id"] != "cal-123" {
-			t.Errorf("expected calendar_id cal-123, got %v", body["on_call_calendar_id"])
+func TestDeleteNoContent(t *testing.T) {
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("method = %s", r.Method)
 		}
-
-		event, ok := body["event"].(map[string]interface{})
-		if !ok {
-			t.Fatal("expected event in request body")
-		}
-		start, _ := event["start"].(map[string]interface{})
-		if start["date"] != "2024-01-15" {
-			t.Errorf("expected start date 2024-01-15, got %v", start["date"])
-		}
-
-		w.WriteHeader(201)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data": map[string]interface{}{
-				"id":                  "rot-new",
-				"on_call_calendar_id": "cal-123",
-				"rrule":               "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;UNTIL=20241231",
-				"start_date":          "2024-01-15T09:00:00Z",
-				"end_date":            "2024-12-31T09:00:00Z",
-				"duration":            480,
-				"members":             []map[string]interface{}{},
-				"created_at":          "2024-01-01T00:00:00Z",
-				"updated_at":          "2024-01-01T00:00:00Z",
-			},
-		})
-	}))
-	defer server.Close()
-
-	c := NewClient(ClientConfig{BaseURL: server.URL, APIToken: "t", OrganizationID: "o"})
-
-	rotation, err := c.CreateOnCallRotation(context.Background(), OnCallRotationRequest{
-		OnCallCalendarID: "cal-123",
-		Event: OnCallRotationEventRequest{
-			Start:    OnCallRotationTimeRequest{Date: "2024-01-15", Hour: "09:00"},
-			Duration: "08:00",
-		},
-		Repeat: OnCallRotationRepeatRequest{
-			Days: []int{1, 2, 3, 4, 5},
-			End:  "2024-12-31",
-		},
-		Members: []OnCallRotationMemberRequest{
-			{ID: "mem-1", Value: "mem-1", Label: "Member 1", Type: "user"},
-		},
+		w.WriteHeader(http.StatusNoContent)
 	})
+	if err := c.Delete(context.Background(), "/v1/x/1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOptRoundTrip(t *testing.T) {
+	type body struct {
+		A Opt[string]   `json:"a,omitzero"`
+		B Opt[int64]    `json:"b,omitzero"`
+		C Opt[[]string] `json:"c,omitzero"`
+	}
+	raw, err := json.Marshal(body{B: Null[int64](), C: Value([]string{"x"})})
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if rotation.ID != "rot-new" {
-		t.Errorf("expected ID rot-new, got %s", rotation.ID)
+	if string(raw) != `{"b":null,"c":["x"]}` {
+		t.Fatalf("marshal = %s", raw)
 	}
-}
-
-// --- APIError Tests ---
-
-func TestAPIError_Error(t *testing.T) {
-	err := &APIError{
-		StatusCode: 422,
-		Message:    "Validation failed",
-		Errors: map[string][]string{
-			"name": {"required"},
-		},
+	var back body
+	if err := json.Unmarshal([]byte(`{"b":null,"c":["y"]}`), &back); err != nil {
+		t.Fatal(err)
 	}
-
-	errStr := err.Error()
-	if errStr == "" {
-		t.Error("expected non-empty error string")
+	if back.A.IsSet() || !back.B.IsNull() {
+		t.Fatalf("decoded presence wrong: %+v", back)
+	}
+	if v, ok := back.C.Get(); !ok || v[0] != "y" {
+		t.Fatalf("decoded value wrong: %+v", back.C)
+	}
+	if back.B.Ptr() != nil || back.C.Ptr() == nil {
+		t.Fatal("Ptr mismatch")
 	}
 }
 
-func TestAPIError_IsNotFound(t *testing.T) {
-	err404 := &APIError{StatusCode: 404}
-	err500 := &APIError{StatusCode: 500}
-
-	if !err404.IsNotFound() {
-		t.Error("expected 404 to be not found")
+func TestParseRetryAfter(t *testing.T) {
+	if parseRetryAfter("3") != 3*time.Second {
+		t.Fatal("seconds")
 	}
-	if err500.IsNotFound() {
-		t.Error("expected 500 to not be not found")
+	if parseRetryAfter("") != 0 || parseRetryAfter("nope") != 0 {
+		t.Fatal("invalid values must be zero")
+	}
+	future := time.Now().Add(90 * time.Second).UTC().Format(http.TimeFormat)
+	if d := parseRetryAfter(future); d < 80*time.Second || d > 91*time.Second {
+		t.Fatalf("http date = %v", d)
 	}
 }
